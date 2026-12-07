@@ -27,6 +27,33 @@ trim() {
   printf '%s' "$s"
 }
 
+set_env() {
+  local file="$1" key="$2" val="$3"
+  [ -f "$file" ] || touch "$file"
+  python3 - "$file" "$key" "$val" <<'PY'
+import re, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r") as f:
+    lines = f.readlines()
+pattern = re.compile(rf"^\s*#?\s*{re.escape(key)}=")
+new_line = f"{key}={val}\n"
+replaced = False
+out = []
+for line in lines:
+    if not replaced and pattern.match(line):
+        out.append(new_line)
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    out.append(new_line)
+with open(path, "w") as f:
+    f.writelines(out)
+PY
+}
+
 pause() { read -r -p "Press Enter to continue..." _ </dev/tty; }
 ask() { # ask "Question" "default" -> REPLY
   local q="$1" d="${2:-}" a
@@ -62,10 +89,10 @@ start_redis() {
       chown -R redis:redis /var/lib/redis /var/log/redis /run/redis 2>/dev/null || true
       if [ -f /etc/redis/redis.conf ]; then
         sudo -u redis redis-server /etc/redis/redis.conf --daemonize yes >>"$LOG" 2>&1 \
-          || redis-server /etc/redis/redis.conf --daemonize yes >>"$LOG" 2>&1 \
-          || redis-server --daemonize yes >>"$LOG" 2>&1 || true
-      else
-        redis-server --daemonize yes >>"$LOG" 2>&1 || true
+          || redis-server /etc/redis/redis.conf --daemonize yes >>"$LOG" 2>&1 || true
+      fi
+      if ! redis-cli ping >/dev/null 2>&1; then
+        redis-server --bind 127.0.0.1 --port 6379 --dir /var/lib/redis --daemonize yes >>"$LOG" 2>&1 || true
       fi
     fi
   fi
@@ -160,10 +187,9 @@ if ! redis-cli ping >/dev/null 2>&1; then
   mkdir -p /var/lib/redis /var/log/redis /run/redis
   chown -R redis:redis /var/lib/redis /var/log/redis /run/redis 2>/dev/null || true
   if [ -f /etc/redis/redis.conf ]; then
-    sudo -u redis redis-server /etc/redis/redis.conf --daemonize yes >/dev/null 2>&1 || redis-server /etc/redis/redis.conf --daemonize yes >/dev/null 2>&1 || redis-server --daemonize yes >/dev/null 2>&1
-  else
-    redis-server --daemonize yes >/dev/null 2>&1
+    sudo -u redis redis-server /etc/redis/redis.conf --daemonize yes >/dev/null 2>&1 || redis-server /etc/redis/redis.conf --daemonize yes >/dev/null 2>&1 || true
   fi
+  redis-cli ping >/dev/null 2>&1 || redis-server --bind 127.0.0.1 --port 6379 --dir /var/lib/redis --daemonize yes >/dev/null 2>&1
 fi
 [ -f $INSTALL_DIR/artisan ] && { pgrep -f "artisan queue:work" >/dev/null 2>&1 || nohup sudo -u www-data php8.3 $INSTALL_DIR/artisan queue:work --sleep=3 --tries=3 >/var/log/paymenter-queue.log 2>&1 & }
 STARTHELPER
@@ -312,6 +338,9 @@ CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4
 CREATE USER IF NOT EXISTS '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
 ALTER USER '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
 GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'127.0.0.1';
+CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
+ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';
 FLUSH PRIVILEGES;
 SQL
   ok "Database '$DB_NAME' ready"
@@ -331,18 +360,30 @@ download_paymenter() {
 configure_app() {
   say "Configuring Paymenter..."
   start_redis
+  redis-cli ping >/dev/null 2>&1 || warn "Redis did not respond on 127.0.0.1:6379"
   cd "$INSTALL_DIR"
   [ -f .env ] || cp .env.example .env
-  sed -i "s|^APP_URL=.*|APP_URL=$SCHEME://$DOMAIN|" .env || true
-  grep -q '^APP_URL=' .env || echo "APP_URL=$SCHEME://$DOMAIN" >>.env
-  sed -i "s|^DB_PASSWORD=.*|DB_PASSWORD=$DB_PASS|; s|^DB_DATABASE=.*|DB_DATABASE=$DB_NAME|; s|^DB_USERNAME=.*|DB_USERNAME=$DB_USER|" .env
+  set_env .env "APP_URL" "$SCHEME://$DOMAIN"
+  set_env .env "DB_CONNECTION" "mariadb"
+  set_env .env "DB_HOST" "127.0.0.1"
+  set_env .env "DB_PORT" "3306"
+  set_env .env "DB_DATABASE" "$DB_NAME"
+  set_env .env "DB_USERNAME" "$DB_USER"
+  set_env .env "DB_PASSWORD" "$DB_PASS"
+  set_env .env "DB_CHARSET" "utf8mb4"
+  set_env .env "DB_COLLATION" "utf8mb4_unicode_ci"
   configure_laravel_proxy
   chown -R www-data:www-data "$INSTALL_DIR"
   sudo -u www-data php8.3 artisan key:generate --force >>"$LOG" 2>&1 || die "key:generate failed"
+  sudo -u www-data php8.3 artisan config:clear >>"$LOG" 2>&1 || true
   sudo -u www-data php8.3 artisan storage:link >>"$LOG" 2>&1 || true
   if ! sudo -u www-data php8.3 artisan migrate --force --seed >>"$LOG" 2>&1; then
-    warn "Standard migration hit partial tables from an earlier run - resetting database and retrying..."
-    sudo -u www-data php8.3 artisan migrate:fresh --force --seed >>"$LOG" 2>&1 || die "Database migration failed (see $LOG)"
+    warn "Standard migration hit partial tables or an error - resetting database and retrying..."
+    mysql -u root -e "DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" >>"$LOG" 2>&1 || true
+    if ! sudo -u www-data php8.3 artisan migrate:fresh --force --seed >>"$LOG" 2>&1; then
+      tail -n 25 "$LOG" >&2
+      die "Database migration failed (see $LOG)"
+    fi
   fi
   sudo -u www-data php8.3 artisan db:seed --class=CustomPropertySeeder --force >>"$LOG" 2>&1 || true
   sudo -u www-data php8.3 artisan app:init "$COMPANY" "$SCHEME://$DOMAIN" >>"$LOG" 2>&1 || warn "app:init reported a problem"
@@ -403,7 +444,7 @@ setup_ssl() {
   apt-get install -y certbot python3-certbot-nginx >>"$LOG" 2>&1
   if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$ADMIN_EMAIL" --redirect >>"$LOG" 2>&1; then
     SCHEME="https"
-    sed -i "s|^APP_URL=.*|APP_URL=https://$DOMAIN|" "$INSTALL_DIR/.env"
+    set_env "$INSTALL_DIR/.env" "APP_URL" "https://$DOMAIN"
     artisan app:init "$COMPANY" "https://$DOMAIN" >>"$LOG" 2>&1 || true
     artisan config:clear >>"$LOG" 2>&1 || true
     ok "HTTPS enabled"
@@ -528,7 +569,6 @@ do_fix() {
   [ -f "$d/artisan" ] || { warn "No Paymenter found in $d"; pause; return; }
   INSTALL_DIR="$d"
 
-  # 1. Start/restart all required backend services
   say "1/7 Starting MariaDB, Redis, PHP-FPM, Nginx & Cron..."
   mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld 2>/dev/null || true
   mkdir -p /run/php && chown www-data:www-data /run/php 2>/dev/null || true
@@ -541,7 +581,6 @@ do_fix() {
   redis-cli ping >/dev/null 2>&1 && ok "Redis is running" || warn "Redis did not respond"
   pgrep -f "php-fpm: master process" >/dev/null 2>&1 && ok "PHP 8.3 FPM is running" || warn "PHP 8.3 FPM did not start"
 
-  # 2. Show current URLs & prompt for target URL (e.g. dixhosting.com)
   say "2/7 Configuring Panel URL (.env, HTTPS proxy & session cookies)..."
   local env_url db_name db_old_url suggested_url raw_input target_url
   env_url="$(trim "$(grep -E '^APP_URL=' "$INSTALL_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"' | tr -d "'")")"
@@ -578,20 +617,20 @@ do_fix() {
 
   cd "$INSTALL_DIR"
   [ -f .env ] || cp .env.example .env
-  sed -i "s|^APP_URL=.*|APP_URL=$target_url|" .env || true
-  grep -q '^APP_URL=' .env || echo "APP_URL=$target_url" >>.env
-  grep -q '^ASSET_URL=' .env && sed -i "s|^ASSET_URL=.*|ASSET_URL=$target_url|" .env || echo "ASSET_URL=$target_url" >>.env
+  set_env .env "APP_URL" "$target_url"
+  set_env .env "ASSET_URL" "$target_url"
+  set_env .env "DB_CHARSET" "utf8mb4"
+  set_env .env "DB_COLLATION" "utf8mb4_unicode_ci"
 
   if [[ "$target_url" == https://* ]]; then
-    grep -q '^SESSION_SECURE_COOKIE=' .env && sed -i 's|^SESSION_SECURE_COOKIE=.*|SESSION_SECURE_COOKIE=true|' .env || echo 'SESSION_SECURE_COOKIE=true' >>.env
+    set_env .env "SESSION_SECURE_COOKIE" "true"
   else
-    grep -q '^SESSION_SECURE_COOKIE=' .env && sed -i 's|^SESSION_SECURE_COOKIE=.*|SESSION_SECURE_COOKIE=false|' .env || echo 'SESSION_SECURE_COOKIE=false' >>.env
+    set_env .env "SESSION_SECURE_COOKIE" "false"
   fi
-  grep -q '^SESSION_DOMAIN=' .env && sed -i 's|^SESSION_DOMAIN=.*|SESSION_DOMAIN=|' .env || echo 'SESSION_DOMAIN=' >>.env
+  set_env .env "SESSION_DOMAIN" ""
   configure_laravel_proxy
   ok ".env & TrustProxies updated to $target_url"
 
-  # 3. Update Database settings table so Paymenter uses the new domain everywhere
   say "3/7 Updating Database settings table to $target_url..."
   local existing_company
   existing_company="$(mysql -N -s -u root "$db_name" -e "SELECT value FROM settings WHERE \`key\`='app_name' LIMIT 1;" 2>/dev/null || true)"
@@ -615,7 +654,6 @@ SQL
   sudo -u www-data php8.3 "$INSTALL_DIR/artisan" app:init "$existing_company" "$target_url" >>"$LOG" 2>&1 || true
   ok "Database URLs updated to $target_url"
 
-  # 4. Configure Nginx with catch-all server_name and HTTPS X-Forwarded-Proto support
   say "4/7 Updating Nginx configuration for $target_url..."
   local clean_host="${target_url#http://}"; clean_host="${clean_host#https://}"; clean_host="${clean_host%%/*}"
   write_nginx_conf "$clean_host www.$clean_host _"
@@ -626,7 +664,6 @@ SQL
     warn "Nginx config test reported an issue (check $LOG)"
   fi
 
-  # Optional Let's Encrypt SSL when switching to a live custom domain on a VPS
   if [[ "$target_url" == https://* ]] && [[ "$clean_host" != *"app.github.dev"* ]] && [ ! -d "/etc/letsencrypt/live/$clean_host" ]; then
     if yesno "Request free Let's Encrypt SSL certificate for $clean_host now? (Choose N if using Cloudflare SSL)"; then
       DOMAIN="$clean_host"
@@ -638,7 +675,6 @@ SQL
     fi
   fi
 
-  # 5. Fix ownership, permissions, storage symlink & publish assets
   say "5/7 Fixing permissions, storage symlink & frontend assets..."
   chown -R www-data:www-data "$INSTALL_DIR"
   chmod -R 775 "$INSTALL_DIR/storage" "$INSTALL_DIR/bootstrap/cache"
@@ -654,7 +690,6 @@ SQL
   chown -R www-data:www-data "$INSTALL_DIR"
   ok "Permissions and assets verified"
 
-  # 6. Flush Redis, clear all Laravel/Livewire caches & restart PHP-FPM + Queue Worker
   say "6/7 Flushing Redis, clearing caches & restarting PHP-FPM + Queue Worker..."
   redis-cli FLUSHALL >>"$LOG" 2>&1 || true
   sudo -u www-data php8.3 "$INSTALL_DIR/artisan" migrate --force >>"$LOG" 2>&1 || true
@@ -665,7 +700,6 @@ SQL
   restart_queue_worker
   ok "Caches flushed & workers restarted"
 
-  # 7. Verify HTML links, Livewire endpoint & info file
   say "7/7 Verifying links & Livewire login endpoint..."
   if [ -f /root/paymenter-info.txt ]; then
     sed -i "s|^URL:.*|URL:        $target_url|" /root/paymenter-info.txt
